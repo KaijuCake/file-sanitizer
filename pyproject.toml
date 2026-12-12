@@ -18,6 +18,8 @@ dependencies = [
 [project.optional-dependencies]
 heif = ["pillow-heif>=0.16"]
 watermark = ["invisible-watermark>=0.2", "numpy"]
+image-repair = ["opencv-python>=4.10", "numpy"]
+lama = ["onnxruntime>=1.20"]
 yara = ["yara-python>=4.3"]
 hf = ["transformers>=4.30"]
 dev = ["pytest>=7", "python-docx>=1.0"]

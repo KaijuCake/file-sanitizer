@@ -7,11 +7,12 @@ from pathlib import Path
 
 from . import images, llm_watermark, malware, ooxml, pdf, textfiles
 from .report import FileReport, Severity
-from .sniff import IMAGE_TYPES, OOXML_TYPES, PREFERRED_EXT, extension_matches, sniff_bytes
+from .sniff import IMAGE_TYPES, OOXML_TYPES, PREFERRED_EXT, TEXT_TYPES, extension_matches, sniff_bytes
 
 DEFAULT_MAX_SIZE = 200 * 1024 * 1024
 CLEAN_TIME_NOTES = {"rebuilt", "c2pa-kept", "clamav", "yara", "llm-watermark", "frames", "hyperlinks",
                     "unsupported", "ai-label-kept"}
+STRUCTURED_TEXT_EXTENSIONS = {".csv", ".tsv", ".json", ".xml", ".yaml", ".yml"}
 
 
 @dataclass
@@ -29,9 +30,15 @@ class Options:
     watermark_tokenizer: str = "words"
     max_size: int = DEFAULT_MAX_SIZE
     force: bool = False  # write cleaned files even if a serious finding survives cleaning
+    image_watermark_region: tuple[int, int, int, int] | None = None
+    strip_prompt_injection: bool = False
+    llm_watermark_replacement: bytes | None = None
+    image_watermark_mask: bytes | None = None
+    image_repair_model: Path | None = None
 
     def text_options(self) -> textfiles.TextOptions:
-        return textfiles.TextOptions(fix_homoglyphs=self.fix_homoglyphs, strip_remote=self.strip_remote)
+        return textfiles.TextOptions(fix_homoglyphs=self.fix_homoglyphs, strip_remote=self.strip_remote,
+                                     strip_prompt_injection=self.strip_prompt_injection)
 
 
 def _scan(data: bytes, name: str, opts: Options, external: bool = True) -> tuple[FileReport, dict]:
@@ -77,9 +84,10 @@ def _scan(data: bytes, name: str, opts: Options, external: bool = True) -> tuple
         try:
             res = llm_watermark.detect(visible, opts.watermark_key, opts.watermark_gamma, opts.watermark_threshold,
                                        llm_watermark.get_tokenizer(opts.watermark_tokenizer))
+            ctx["watermark"] = res
             msg = ("Statistical AI-text watermark detected for this key" if res.detected
                    else "No AI-text watermark detected for this key")
-            rep.add(Severity.INFO, "llm-watermark", msg + " (detection only; text is not changed)", **res.to_dict())
+            rep.add(Severity.INFO, "llm-watermark", msg, **res.to_dict())
         except (ValueError, RuntimeError) as e:
             rep.add(Severity.INFO, "llm-watermark", f"Watermark check failed: {e}")
 
@@ -115,13 +123,42 @@ def clean_bytes(data: bytes, name: str, opts: Options | None = None) -> tuple[Fi
     kind = ctx["kind"]
     out: bytes | None = None
     out_kind = kind
+    region = opts.image_watermark_region
+    mask = opts.image_watermark_mask
+    repairing = region is not None or mask is not None
+    replacement = opts.llm_watermark_replacement
+    structured_text = kind == "text" and Path(name).suffix.lower() in STRUCTURED_TEXT_EXTENSIONS
+    if repairing and kind not in IMAGE_TYPES:
+        rep.action, rep.error = "skipped", "Watermark repair requires a single-frame JPEG, PNG or WebP"
+        return rep, None, name
+    if (repairing and replacement is not None) or (region is not None and mask is not None):
+        rep.action, rep.error = "skipped", "Choose one watermark repair or replacement selection"
+        return rep, None, name
+    if opts.image_repair_model is not None and not repairing:
+        rep.action, rep.error = "skipped", "A repair model requires an image watermark region or mask"
+        return rep, None, name
+    if structured_text and opts.strip_prompt_injection and rep.has("prompt-injection"):
+        rep.action, rep.error = "skipped", "Removing text lines could invalidate this structured file"
+        return rep, None, name
     try:
-        if kind in IMAGE_TYPES:
+        if replacement is not None:
+            if kind not in ("text", "markdown") or structured_text:
+                raise ValueError("AI-text watermark replacement requires a plain text or Markdown input")
+            if "watermark" not in ctx or not ctx["watermark"].detected:
+                raise ValueError("the supplied watermark settings did not detect a watermark in the source")
+            if sniff_bytes(replacement, name) != kind:
+                raise ValueError("watermark replacement must be valid text of the same type as the source")
+            out = textfiles.process_text(replacement, kind, FileReport(path=name), opts.text_options())
+        elif kind in IMAGE_TYPES:
             facts: images.ImageFacts = ctx["facts"]
             if kind == "heif" and not images.HEIF_AVAILABLE:
                 rep.action, rep.error = "skipped", "HEIC/HEIF support needs the 'pillow-heif' package"
                 return rep, None, name
             if facts.c2pa and not opts.strip_provenance:
+                if repairing:
+                    rep.action, rep.error = "skipped", ("Watermark repair would invalidate Content Credentials. "
+                                                       "Use --strip-provenance to allow the edit.")
+                    return rep, None, name
                 if rep.max_severity >= Severity.HIGH:
                     rep.action = "skipped"
                     rep.error = ("File has Content Credentials (C2PA) and a serious threat. Rebuilding it would remove "
@@ -132,11 +169,13 @@ def clean_bytes(data: bytes, name: str, opts: Options | None = None) -> tuple[Fi
                         "(use --strip-provenance to rebuild it without metadata)")
                 return rep, data, _output_name(name, kind, kind)
             out, out_kind = images.clean(data, kind, facts, keep_ai_label=not opts.strip_provenance,
-                                         jpeg_quality=opts.jpeg_quality, keep_icc=opts.keep_icc)
+                                         jpeg_quality=opts.jpeg_quality, keep_icc=opts.keep_icc,
+                                         watermark_region=region, watermark_mask=mask,
+                                         repair_model=opts.image_repair_model)
             if facts.ai_source_type and not opts.strip_provenance and kind in ("jpeg", "png", "webp"):
                 rep.add(Severity.INFO, "ai-label-kept", "Kept the AI-generated label (use --strip-provenance to "
                         "remove it)")
-        elif kind in ("text", "markdown", "html", "svg"):
+        elif kind in TEXT_TYPES:
             if "text_out" not in ctx:
                 raise ValueError("text could not be parsed")
             out = ctx["text_out"]
@@ -157,16 +196,37 @@ def clean_bytes(data: bytes, name: str, opts: Options | None = None) -> tuple[Fi
 
     # Verify: scan the result and only claim removals the rescan confirms.
     out_name = _output_name(name, kind, out_kind)
-    after, _ = _scan(out, out_name, opts, external=False)
-    remaining = {(f.category, f.message) for f in after.findings}
-    for f in rep.findings:
-        f.removed = (f.category, f.message) not in remaining and f.category not in CLEAN_TIME_NOTES
+    after, verified = _scan(out, out_name, opts, external=False)
+    if replacement is not None:
+        result = verified.get("watermark")
+        if result is None or result.tokens_scored < llm_watermark.MIN_TOKENS or result.detected:
+            rep.action, rep.error = "skipped", ("Could not verify the replacement. It must have enough distinct "
+                                               "token pairs and fall below the watermark threshold.")
+            return rep, None, name
+    if (repairing or (opts.strip_prompt_injection and kind in TEXT_TYPES)) and after.has("malformed"):
+        rep.action, rep.error = "skipped", "Could not parse the edited file for verification"
+        return rep, None, name
+    if opts.strip_prompt_injection and after.has("prompt-injection") and not opts.force:
+        rep.action, rep.error = "skipped", ("Possible AI-directed instructions survived cleaning "
+                                           "(use --force to write the file anyway)")
+        return rep, None, name
     leftovers = [f for f in after.findings if f.severity >= Severity.HIGH]
     if leftovers and not opts.force:
         rep.action = "skipped"
         rep.error = "Serious findings survived cleaning: " + ", ".join(sorted({f.category for f in leftovers})) + \
                     " (use --force to write the file anyway)"
         return rep, None, name
+    remaining = {(f.category, f.message) for f in after.findings}
+    for f in rep.findings:
+        if f.category == "llm-watermark" and replacement is not None:
+            f.removed = True
+        else:
+            f.removed = (f.category, f.message) not in remaining and f.category not in CLEAN_TIME_NOTES
+    if repairing:
+        details = {"region": region} if region is not None else {"selection": "mask"}
+        method = "LaMa" if opts.image_repair_model is not None else "local"
+        rep.add(Severity.INFO, "watermark-region-repaired", f"Repaired selected image watermark pixels ({method})",
+                **details)
     rep.action = "cleaned"
     return rep, out, out_name
 
