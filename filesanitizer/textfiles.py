@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from lxml import etree
 from lxml import html as lhtml
 
-from .injection import find_injection
+from .injection import find_injection, strip_injection_lines
 from .report import FileReport, Severity
 from .unicode_clean import UnicodeResult, clean_unicode
 
@@ -17,6 +17,7 @@ from .unicode_clean import UnicodeResult, clean_unicode
 class TextOptions:
     fix_homoglyphs: bool = True
     strip_remote: bool = True
+    strip_prompt_injection: bool = False
 
 
 def decode_text(data: bytes) -> tuple[str, str]:
@@ -38,7 +39,8 @@ def report_unicode(res: UnicodeResult, rep: FileReport, where: str = "") -> None
                 decoded=hidden)
     if res.vs_payloads:
         hidden = " | ".join(res.vs_payloads)[:500]
-        rep.add(Severity.MEDIUM, "hidden-unicode-text",
+        severity = Severity.HIGH if find_injection(hidden) else Severity.MEDIUM
+        rep.add(severity, "hidden-unicode-text",
                 f"Data smuggled in invisible variation selectors{loc}", decoded=hidden)
     if res.zero_width:
         detail: dict = {"counts": res.zero_width}
@@ -47,6 +49,9 @@ def report_unicode(res: UnicodeResult, rep: FileReport, where: str = "") -> None
         rep.add(Severity.LOW, "invisible-chars",
                 f"{sum(res.zero_width.values())} zero-width/invisible characters{loc} (often used to fingerprint or "
                 "track copies of text)", **detail)
+        if res.zero_width_bits and find_injection(res.zero_width_bits):
+            rep.add(Severity.HIGH, "hidden-unicode-text", f"Hidden instructions encoded in zero-width characters{loc}",
+                    decoded=res.zero_width_bits[:500])
     if res.bidi:
         rep.add(Severity.MEDIUM, "bidi-controls",
                 f"{res.bidi} bidirectional control characters{loc} (can make text display differently than it reads)")
@@ -77,6 +82,12 @@ _MD_HTML_IMG = re.compile(r"<img\b[^>]*\bsrc\s*=\s*[\"']?((?:https?:)?//[^\"'\s>
 _MD_JS_LINK = re.compile(r"\]\(\s*(?:javascript|vbscript|data:text/html)(?:[^()\s]|\([^()]*\))*\)", re.I)
 
 
+def _report_injection(rep: FileReport, hits: list[str]) -> None:
+    if hits:
+        rep.add(Severity.MEDIUM, "prompt-injection", "Visible or accessible text that looks like instructions "
+                "aimed at an AI model", excerpts=hits)
+
+
 def process_text(data: bytes, kind: str, rep: FileReport, opts: TextOptions) -> bytes:
     text, enc = decode_text(data)
     if kind == "markdown":
@@ -84,11 +95,10 @@ def process_text(data: bytes, kind: str, rep: FileReport, opts: TextOptions) -> 
     res = clean_unicode(text, fix_homoglyphs=opts.fix_homoglyphs)
     report_unicode(res, rep)
     hits = find_injection(res.cleaned)
-    if hits:
-        rep.add(Severity.MEDIUM, "prompt-injection", "Visible text that looks like instructions aimed at an AI model "
-                "(reported, not removed)", excerpts=hits)
+    _report_injection(rep, hits)
+    cleaned = strip_injection_lines(res.cleaned) if hits and opts.strip_prompt_injection else res.cleaned
     out_enc = "utf-8" if enc in ("utf-8", "utf-8-sig", "latin-1") else enc
-    return res.cleaned.encode(out_enc)
+    return cleaned.encode(out_enc)
 
 
 def _markdown(text: str, rep: FileReport, opts: TextOptions) -> str:
@@ -150,6 +160,7 @@ _HIDDEN_STYLE = re.compile(
     r"\s*(?:;|$)|(?:left|top|text-indent)\s*:\s*-\d{3,}px|(?:width|height)\s*:\s*0(?:px)?\s*;.*overflow\s*:\s*hidden",
     re.I)
 _KEEP_META = {"charset", "viewport", "content-type", "color-scheme"}
+_TEXT_ATTRS = {"alt", "title", "aria-label", "placeholder", "value", "content"}
 
 
 def _tiny(el: etree._Element) -> bool:
@@ -279,7 +290,7 @@ def _sanitize_tree(root: etree._Element, rep: FileReport, opts: TextOptions, svg
                     remote += 1
                     if opts.strip_remote:
                         el.set(a, _CSS_REMOTE.sub("", val))
-            elif name in ("alt", "title", "aria-label", "placeholder", "value", "content"):
+            elif name in _TEXT_ATTRS:
                 r = clean_unicode(el.get(a, ""), opts.fix_homoglyphs)
                 if r.changed:
                     _merge(uni_total, r)
@@ -330,11 +341,21 @@ def _sanitize_tree(root: etree._Element, rep: FileReport, opts: TextOptions, svg
         rep.add(Severity.MEDIUM, "form", f"{forms} forms (submission targets removed)").removed = True
     report_unicode(uni_total, rep)
     rep.mark_removed(*UNICODE_CATEGORIES)
-    visible = " ".join(root.itertext()) if hasattr(root, "itertext") else ""
-    hits = find_injection(visible)
-    if hits:
-        rep.add(Severity.MEDIUM, "prompt-injection", "Visible text that looks like instructions aimed at an AI model "
-                "(reported, not removed)", excerpts=hits)
+    hits = find_injection(" ".join(root.itertext()))
+    for el in root.iter():
+        for attr, val in list(el.attrib.items()):
+            if local(attr) in _TEXT_ATTRS:
+                matches = find_injection(val, limit=1)
+                if matches and len(hits) < 5:
+                    hits.extend(matches)
+                if matches and opts.strip_prompt_injection:
+                    del el.attrib[attr]
+        if hits and opts.strip_prompt_injection:
+            for field in ("text", "tail"):
+                value = getattr(el, field)
+                if value:
+                    setattr(el, field, strip_injection_lines(value))
+    _report_injection(rep, hits)
 
 
 def _merge(total: UnicodeResult, r: UnicodeResult) -> None:

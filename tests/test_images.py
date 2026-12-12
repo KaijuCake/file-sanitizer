@@ -3,8 +3,9 @@ import struct
 import zlib
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageChops, ImageOps
 
+from filesanitizer.cli import main
 from filesanitizer.engine import Options, clean_bytes, scan_bytes
 
 from . import fixtures as fx
@@ -35,6 +36,39 @@ def test_jpeg_orientation_applied_before_stripping():
     rep, out, _ = clean_bytes(fx.jpeg_tracking(orientation=6), "rot.jpg")
     with Image.open(io.BytesIO(out)) as im:
         assert im.size == (48, 64)  # rotated, so it still displays the right way up
+
+
+def test_cli_repairs_image_watermark_in_oriented_pixel_coordinates(tmp_path):
+    pytest.importorskip("cv2")
+    original = tmp_path / "photo.png"
+    base = Image.new("RGBA", (48, 32), (40, 90, 140, 210))
+    marked = base.copy()
+    marked.paste((230, 220, 210, 255), (8, 13, 14, 22))
+    marked.save(original, exif=fx._exif(gps=False, orientation=6))
+    original_bytes = original.read_bytes()
+    output = tmp_path / "clean"
+
+    assert main(["clean", str(original), "--remove-image-watermark", "10,8,9,6", "-o", str(output)]) == 0
+
+    assert original.read_bytes() == original_bytes
+    with Image.open(io.BytesIO(original_bytes)) as source, Image.open(output / "photo.png") as repaired:
+        assert repaired.size == (32, 48)
+        baseline = ImageOps.exif_transpose(source)
+        for changed in ImageChops.difference(repaired, baseline).split():
+            assert changed.getbbox() == (10, 8, 19, 14)
+        assert all(abs(actual - expected) <= 3
+                   for actual, expected in zip(repaired.getpixel((14, 11)), base.getpixel((0, 0))))
+
+
+@pytest.mark.parametrize("builder,name,region,reason", [
+    (fx.png_c2pa, "signed.png", (1, 1, 5, 5), "--strip-provenance"),
+    (fx.png_tracking, "photo.png", (60, 40, 14, 14), "outside"),
+    (fx.gif_animated, "animated.gif", (1, 1, 5, 5), "single-frame"),
+])
+def test_watermark_repair_rejects_uneditable_inputs(builder, name, region, reason):
+    rep, out, _ = clean_bytes(builder(), name, Options(image_watermark_region=region))
+    assert out is None
+    assert reason in rep.error
 
 
 def test_ai_label_kept_by_default_and_removable():

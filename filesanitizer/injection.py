@@ -32,3 +32,21 @@ def find_injection(text: str, limit: int = 5) -> list[str]:
         if len(hits) >= limit:
             break
     return hits
+
+
+def strip_injection_lines(text: str) -> str:
+    """Drop every line touched by a match, including matches spanning multiple lines."""
+    matches = iter(_RX.finditer(text))
+    match = next(matches, None)
+    if match is None:
+        return text
+    kept = []
+    start = 0
+    for line in text.splitlines(keepends=True):
+        end = start + len(line)
+        while match is not None and match.end() <= start:
+            match = next(matches, None)
+        if match is None or match.start() >= end:
+            kept.append(line)
+        start = end
+    return "".join(kept)

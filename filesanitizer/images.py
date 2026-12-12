@@ -437,17 +437,59 @@ def _fresh(frame: Image.Image) -> Image.Image:
     return new
 
 
+def _repair_region(im: Image.Image, region: tuple[int, int, int, int]) -> Image.Image:
+    """Inpaint a rectangular mask, using nearby pixels from the oriented image."""
+    x, y, width, height = region
+    right, bottom = x + width, y + height
+    if not (0 <= x < right <= im.width and 0 <= y < bottom <= im.height):
+        raise ValueError(f"watermark region lies outside the {im.width}x{im.height} image")
+    if width == im.width and height == im.height:
+        raise ValueError("watermark region must leave surrounding pixels for repair")
+    if im.mode in ("1", "P", "PA") or "transparency" in im.info:
+        im = im.convert("RGBA" if "transparency" in im.info or im.mode == "PA" else "RGB")
+    if im.mode not in ("L", "LA", "RGB", "RGBA"):
+        raise ValueError(f"watermark repair does not support {im.mode} images")
+    try:
+        import cv2
+        import numpy as np
+    except ImportError as exc:
+        raise RuntimeError("install file-sanitizer[image-repair] to repair watermark regions") from exc
+
+    # Inpaint only the patch and a border, keeping the rest of the raster intact.
+    radius = 3
+    left = max(0, x - radius)
+    top = max(0, y - radius)
+    patch = im.crop((left, top, min(im.width, right + radius), min(im.height, bottom + radius)))
+    box = x - left, y - top, right - left, bottom - top
+    mask = np.zeros((patch.height, patch.width), dtype=np.uint8)
+    mask[box[1]:box[3], box[0]:box[2]] = 255
+    bands = [Image.fromarray(cv2.inpaint(np.asarray(band), mask, radius, cv2.INPAINT_TELEA))
+             for band in patch.split()]
+    repaired = Image.merge(im.mode, bands)
+    im.paste(repaired.crop(box), (x, y))
+    return im
+
+
 def clean(data: bytes, kind: str, facts: ImageFacts, *, keep_ai_label: bool = True,
-          jpeg_quality: int = 95, keep_icc: bool = True) -> tuple[bytes, str]:
+          jpeg_quality: int = 95, keep_icc: bool = True,
+          watermark_region: tuple[int, int, int, int] | None = None) -> tuple[bytes, str]:
     """Re-encode the image and return (bytes, type). Raises ValueError if it can't be decoded."""
     out = BytesIO()
     with Image.open(BytesIO(data)) as im:
         icc = im.info.get("icc_profile") if keep_icc else None
         xmp = _xmp_label(facts.ai_source_type) if keep_ai_label and facts.ai_source_type else None
         n_frames = getattr(im, "n_frames", 1)
+        if watermark_region is not None and (n_frames != 1 or kind not in ("jpeg", "png", "webp")):
+            raise ValueError("watermark repair requires a single-frame JPEG, PNG or WebP")
+
+        def oriented(frame: Image.Image) -> Image.Image:
+            frame = ImageOps.exif_transpose(frame)
+            if watermark_region is not None:
+                frame = _repair_region(frame, watermark_region)
+            return frame
 
         if kind == "jpeg":
-            img = _fresh(ImageOps.exif_transpose(im))
+            img = _fresh(oriented(im))
             if img.mode not in ("RGB", "L", "CMYK"):
                 img = img.convert("RGB")
             kwargs: dict = {"quality": jpeg_quality, "subsampling": 0, "optimize": True}
@@ -461,7 +503,7 @@ def clean(data: bytes, kind: str, facts: ImageFacts, *, keep_ai_label: bool = Tr
         if kind == "png" and n_frames == 1:
             from PIL.PngImagePlugin import PngInfo
 
-            img = _fresh(ImageOps.exif_transpose(im))
+            img = _fresh(oriented(im))
             info = PngInfo()
             if xmp:
                 info.add_itxt("XML:com.adobe.xmp", xmp.decode("utf-8"), zip=False)
@@ -481,7 +523,7 @@ def clean(data: bytes, kind: str, facts: ImageFacts, *, keep_ai_label: bool = Tr
                 if kind in ("webp", "png", "heif", "tiff"):
                     if f.mode not in ("RGB", "RGBA", "L", "LA", "I;16", "I", "F", "1", "CMYK"):
                         f = f.convert("RGBA")
-                    f = _fresh(ImageOps.exif_transpose(f) if n_frames == 1 else f)
+                    f = _fresh(oriented(f) if n_frames == 1 else f)
                 frames.append(f)
             first, rest = frames[0], frames[1:]
             if kind == "gif":

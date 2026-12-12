@@ -9,3 +9,4 @@ samples/
 samples-clean/
 sanitized/
 .ruff_cache/
+.harness/

@@ -7,8 +7,7 @@ key, then nudges sampling toward green tokens. Unwatermarked text contains green
 rate ``gamma``; watermarked text contains far more, which shows up as a large z-score.
 
 Detection only works when you know the scheme, the key and the tokenizer the generator
-used. With the wrong key every text looks unwatermarked. There is deliberately no code
-here that removes or weakens such a watermark.
+used. The cleaner can use the same detector to check a user-supplied rewrite.
 """
 
 from __future__ import annotations
@@ -20,6 +19,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 Tokenizer = Callable[[str], list[str]]
+MIN_TOKENS = 25
 
 _WORDS = re.compile(r"\w+|[^\w\s]", re.UNICODE)
 
@@ -62,7 +62,7 @@ class WatermarkResult:
 
     @property
     def detected(self) -> bool:
-        return self.tokens_scored >= 25 and self.z_score >= self.threshold
+        return self.tokens_scored >= MIN_TOKENS and self.z_score >= self.threshold
 
     def to_dict(self) -> dict[str, float | int | bool]:
         return {
