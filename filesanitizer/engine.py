@@ -33,6 +33,8 @@ class Options:
     image_watermark_region: tuple[int, int, int, int] | None = None
     strip_prompt_injection: bool = False
     llm_watermark_replacement: bytes | None = None
+    image_watermark_mask: bytes | None = None
+    image_repair_model: Path | None = None
 
     def text_options(self) -> textfiles.TextOptions:
         return textfiles.TextOptions(fix_homoglyphs=self.fix_homoglyphs, strip_remote=self.strip_remote,
@@ -122,10 +124,18 @@ def clean_bytes(data: bytes, name: str, opts: Options | None = None) -> tuple[Fi
     out: bytes | None = None
     out_kind = kind
     region = opts.image_watermark_region
+    mask = opts.image_watermark_mask
+    repairing = region is not None or mask is not None
     replacement = opts.llm_watermark_replacement
     structured_text = kind == "text" and Path(name).suffix.lower() in STRUCTURED_TEXT_EXTENSIONS
-    if region is not None and kind not in IMAGE_TYPES:
+    if repairing and kind not in IMAGE_TYPES:
         rep.action, rep.error = "skipped", "Watermark repair requires a single-frame JPEG, PNG or WebP"
+        return rep, None, name
+    if (repairing and replacement is not None) or (region is not None and mask is not None):
+        rep.action, rep.error = "skipped", "Choose one watermark repair or replacement selection"
+        return rep, None, name
+    if opts.image_repair_model is not None and not repairing:
+        rep.action, rep.error = "skipped", "A repair model requires an image watermark region or mask"
         return rep, None, name
     if structured_text and opts.strip_prompt_injection and rep.has("prompt-injection"):
         rep.action, rep.error = "skipped", "Removing text lines could invalidate this structured file"
@@ -145,7 +155,7 @@ def clean_bytes(data: bytes, name: str, opts: Options | None = None) -> tuple[Fi
                 rep.action, rep.error = "skipped", "HEIC/HEIF support needs the 'pillow-heif' package"
                 return rep, None, name
             if facts.c2pa and not opts.strip_provenance:
-                if region is not None:
+                if repairing:
                     rep.action, rep.error = "skipped", ("Watermark repair would invalidate Content Credentials. "
                                                        "Use --strip-provenance to allow the edit.")
                     return rep, None, name
@@ -160,7 +170,8 @@ def clean_bytes(data: bytes, name: str, opts: Options | None = None) -> tuple[Fi
                 return rep, data, _output_name(name, kind, kind)
             out, out_kind = images.clean(data, kind, facts, keep_ai_label=not opts.strip_provenance,
                                          jpeg_quality=opts.jpeg_quality, keep_icc=opts.keep_icc,
-                                         watermark_region=region)
+                                         watermark_region=region, watermark_mask=mask,
+                                         repair_model=opts.image_repair_model)
             if facts.ai_source_type and not opts.strip_provenance and kind in ("jpeg", "png", "webp"):
                 rep.add(Severity.INFO, "ai-label-kept", "Kept the AI-generated label (use --strip-provenance to "
                         "remove it)")
@@ -192,7 +203,7 @@ def clean_bytes(data: bytes, name: str, opts: Options | None = None) -> tuple[Fi
             rep.action, rep.error = "skipped", ("Could not verify the replacement. It must have enough distinct "
                                                "token pairs and fall below the watermark threshold.")
             return rep, None, name
-    if (region is not None or (opts.strip_prompt_injection and kind in TEXT_TYPES)) and after.has("malformed"):
+    if (repairing or (opts.strip_prompt_injection and kind in TEXT_TYPES)) and after.has("malformed"):
         rep.action, rep.error = "skipped", "Could not parse the edited file for verification"
         return rep, None, name
     if opts.strip_prompt_injection and after.has("prompt-injection") and not opts.force:
@@ -211,9 +222,11 @@ def clean_bytes(data: bytes, name: str, opts: Options | None = None) -> tuple[Fi
             f.removed = True
         else:
             f.removed = (f.category, f.message) not in remaining and f.category not in CLEAN_TIME_NOTES
-    if region is not None:
-        rep.add(Severity.INFO, "watermark-region-repaired", "Repaired selected image watermark region",
-                region=region)
+    if repairing:
+        details = {"region": region} if region is not None else {"selection": "mask"}
+        method = "LaMa" if opts.image_repair_model is not None else "local"
+        rep.add(Severity.INFO, "watermark-region-repaired", f"Repaired selected image watermark pixels ({method})",
+                **details)
     rep.action = "cleaned"
     return rep, out, out_name
 

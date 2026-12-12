@@ -87,6 +87,7 @@ def _options(a: argparse.Namespace) -> Options:
         watermark_threshold=a.watermark_threshold, watermark_tokenizer=a.watermark_tokenizer,
         max_size=a.max_size * 1024 * 1024, force=getattr(a, "force", False),
         image_watermark_region=getattr(a, "remove_image_watermark", None),
+        image_repair_model=getattr(a, "image_repair_model", None),
         strip_prompt_injection=getattr(a, "strip_prompt_injection", False),
     )
 
@@ -119,6 +120,10 @@ def build_parser() -> argparse.ArgumentParser:
     watermark = c.add_mutually_exclusive_group()
     watermark.add_argument("--remove-image-watermark", type=_parse_region, metavar="X,Y,WIDTH,HEIGHT",
                            help="repair a selected pixel region on supported still images")
+    watermark.add_argument("--image-watermark-mask", type=Path, metavar="PNG",
+                           help="repair white pixels in a grayscale PNG mask for one still image")
+    c.add_argument("--image-repair-model", type=Path, metavar="ONNX",
+                   help="use a local Carve LaMa model for the selected image pixels")
     watermark.add_argument("--llm-watermark-replacement", metavar="FILE",
                            help="use a supplied rewrite after checking it against --watermark-key")
     c.add_argument("--strip-prompt-injection", action="store_true",
@@ -135,6 +140,22 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     a = parser.parse_args(argv)
     opts = _options(a)
+    mask_path = getattr(a, "image_watermark_mask", None)
+    if opts.image_repair_model is not None:
+        if opts.image_watermark_region is None and mask_path is None:
+            parser.error("--image-repair-model requires an image watermark region or mask")
+        if not opts.image_repair_model.is_file():
+            parser.error("image repair model file does not exist")
+    if mask_path is not None:
+        if len(a.paths) != 1 or not Path(a.paths[0]).is_file():
+            parser.error("--image-watermark-mask requires one input image")
+        try:
+            with mask_path.open("rb") as source:
+                opts.image_watermark_mask = source.read(max(0, opts.max_size) + 1)
+        except OSError as exc:
+            parser.error(f"could not read image watermark mask: {exc}")
+        if len(opts.image_watermark_mask) > opts.max_size:
+            parser.error("image watermark mask exceeds --max-size")
     if getattr(a, "llm_watermark_replacement", None) is not None:
         if not a.watermark_key or len(a.paths) != 1 or not Path(a.paths[0]).is_file():
             parser.error("--llm-watermark-replacement requires --watermark-key and one input file")

@@ -53,6 +53,7 @@ pip install .                 # core: Pillow, lxml, pypdf
 pip install ".[heif]"         # + HEIC/HEIF photos
 pip install ".[watermark]"    # + Stable Diffusion invisible-watermark detection
 pip install ".[image-repair]" # + selected image watermark region repair
+pip install ".[image-repair,lama]" # + runtime for a local LaMa model
 pip install ".[yara]"         # + YARA rules
 ```
 
@@ -76,6 +77,8 @@ Common options:
 | `--report FILE` | (`clean`) save the JSON report |
 | `--strip-provenance` | (`clean`) also remove C2PA manifests and AI-generated labels |
 | `--remove-image-watermark X,Y,WIDTH,HEIGHT` | (`clean`) repair a selected rectangle in a still JPEG, PNG or WebP |
+| `--image-watermark-mask PNG` | (`clean`) repair pixels selected by a grayscale mask for one still image |
+| `--image-repair-model ONNX` | (`clean`) use the local Carve LaMa model with a rectangle or mask |
 | `--strip-prompt-injection` | (`clean`) remove text lines or attributes with suspected AI-directed instructions |
 | `--llm-watermark-replacement FILE` | (`clean`) use a supplied text or Markdown rewrite after checking it with `--watermark-key` |
 | `--keep-remote` | (`clean`) keep remote images/stylesheets in HTML and Markdown |
@@ -108,10 +111,22 @@ Watermarks and provenance labels tell people where a file came from. This tool r
 file-sanitizer clean marked.md --watermark-key KEY --llm-watermark-replacement rewrite.md -o clean/
 ```
 
-For a visible image watermark such as a copyright overlay, select a rectangle around the mark. On lossy JPEG or WebP files, include a few pixels around the edge to cover compression artifacts. Coordinates are in pixels from the top-left after applying EXIF orientation. The cleaner fills the rectangle from surrounding pixels and preserves the image dimensions. Review the repaired area for artifacts, especially on textured backgrounds. Editing an image with C2PA Content Credentials requires `--strip-provenance`.
+For a visible image watermark such as a copyright overlay, select a rectangle around the mark. Coordinates start at the top-left of the EXIF-oriented image. On lossy JPEG or WebP files, include a few pixels around the mark to cover compression artifacts. The local repair fits smooth gradients, looks for nearby matching texture, and continues strong edges when the surrounding pixels support them. It uses OpenCV inpainting for other selections.
 
 ```sh
 file-sanitizer clean photo.png --remove-image-watermark 820,615,168,32 -o clean/
+```
+
+For thin lettering or irregular marks, use an 8-bit grayscale or black-and-white PNG with the same dimensions as the oriented image. White selects pixels to repair, black keeps pixels, and gray values at or above 128 count as white. A tight mask preserves detail between letters. Repaired PNG and WebP copies preserve unselected decoded pixels. JPEG output is re-encoded. Editing an image with C2PA Content Credentials requires `--strip-provenance`.
+
+```sh
+file-sanitizer clean photo.png --image-watermark-mask mark.png -o clean/
+```
+
+For larger selections on detailed, opaque photos, try a local [Carve LaMa 512×512 FP32 ONNX model](https://huggingface.co/Carve/LaMa-ONNX/blob/c3c0c9e468934d62e79c329e35d82dd09ff8c444/lama_fp32.onnx). Install the `image-repair` and `lama` extras and download the model separately. Inference runs locally on the CPU and can generate plausible replacement detail. Compare it with the default repair, especially on repeated patterns and gradients.
+
+```sh
+file-sanitizer clean photo.png --image-watermark-mask mark.png --image-repair-model lama_fp32.onnx -o clean/
 ```
 
 Hidden AI-directed payloads in invisible Unicode and supported markup are removed during normal cleaning. Use `--strip-prompt-injection` when you also want to remove matching lines in plain text or Markdown, or matching text lines and attributes in HTML or SVG. The rules are heuristic and can also match quoted or instructional content. Review the cleaned copy. If matching instructions survive, the cleaner skips the file unless you pass `--force`. Structured text files such as JSON are skipped if removing a line could break their format.

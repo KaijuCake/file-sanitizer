@@ -3,7 +3,7 @@ import struct
 import zlib
 
 import pytest
-from PIL import Image, ImageChops, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageOps, ImageStat
 
 from filesanitizer.cli import main
 from filesanitizer.engine import Options, clean_bytes, scan_bytes
@@ -69,6 +69,83 @@ def test_watermark_repair_rejects_uneditable_inputs(builder, name, region, reaso
     rep, out, _ = clean_bytes(builder(), name, Options(image_watermark_region=region))
     assert out is None
     assert reason in rep.error
+
+
+def test_cli_image_mask_preserves_the_pixels_between_glyphs(tmp_path):
+    pytest.importorskip("cv2")
+    original = tmp_path / "gradient.png"
+    selection = tmp_path / "mask.png"
+    base = Image.new("RGB", (96, 64))
+    base.putdata([(32 + x, 60 + y, 85 + x + y) for y in range(base.height) for x in range(base.width)])
+    mask = Image.new("L", base.size)
+    draw = ImageDraw.Draw(mask)
+    draw.rectangle((18, 17, 23, 35), fill=255)
+    draw.rectangle((27, 27, 40, 34), fill=255)
+    draw.rectangle((46, 17, 51, 35), fill=255)
+    marked = base.copy()
+    marked.paste((245, 245, 245), mask=mask)
+    marked.save(original)
+    mask.save(selection)
+    output = tmp_path / "clean"
+
+    assert main(["clean", str(original), "--image-watermark-mask", str(selection), "-o", str(output)]) == 0
+
+    with Image.open(output / original.name) as repaired:
+        assert ImageChops.difference(repaired, base).getbbox() is None
+
+
+def test_repair_continues_an_oblique_edge_across_the_selection():
+    pytest.importorskip("cv2")
+    base = Image.new("RGB", (140, 96))
+    base.putdata([(30, 65, 110) if 5 * y > 3 * x + 16 else (225, 190, 85)
+                  for y in range(base.height) for x in range(base.width)])
+    marked = base.copy()
+    marked.paste((245, 245, 245), (30, 27, 110, 58))
+    buf = io.BytesIO()
+    marked.save(buf, "PNG")
+    rep, out, _ = clean_bytes(buf.getvalue(), "edge.png", Options(image_watermark_region=(30, 27, 80, 31)))
+    assert rep.action == "cleaned"
+    with Image.open(io.BytesIO(out)) as repaired:
+        errors = ImageChops.difference(repaired, base).crop((30, 27, 110, 58))
+        assert sum(ImageStat.Stat(errors).mean) / 3 < 4
+
+
+def test_repaired_webp_does_not_recompress_unselected_pixels():
+    pytest.importorskip("cv2")
+    source = fx.webp_tracking()
+    rep, out, _ = clean_bytes(source, "photo.webp", Options(image_watermark_region=(17, 14, 19, 8)))
+    assert rep.action == "cleaned"
+    with Image.open(io.BytesIO(source)) as before, Image.open(io.BytesIO(out)) as after:
+        original = ImageOps.exif_transpose(before).convert("RGB")
+        diff = ImageChops.difference(after.convert("RGB"), original)
+        diff.paste((0, 0, 0), (17, 14, 36, 22))
+        assert diff.getbbox() is None
+
+
+def test_lama_downsampling_preserves_a_separate_one_pixel_selection(tmp_path, monkeypatch):
+    pytest.importorskip("cv2")
+    import numpy as np
+
+    from filesanitizer import lama
+
+    class Model:
+        def run(self, outputs, inputs):
+            mask = inputs["mask"]
+            assert mask.shape == (1, 1, 512, 512)
+            assert mask[..., :120].any() and mask[..., 400:].any()
+            return [np.full((1, 3, 512, 512), 80, dtype=np.float32)]
+
+    monkeypatch.setattr(lama, "_session", lambda path: Model())
+    source = Image.new("RGB", (1257, 197), (80, 80, 80))
+    mask = Image.new("L", source.size)
+    mask.paste(255, (20, 80, 150, 110))
+    mask.putpixel((1170, 83), 255)
+    marked = source.copy()
+    marked.paste((245, 245, 245), mask=mask)
+
+    repaired = lama.repair(marked, mask, tmp_path / "test.onnx")
+
+    assert ImageChops.difference(repaired, source).getbbox() is None
 
 
 def test_ai_label_kept_by_default_and_removable():
