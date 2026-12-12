@@ -250,11 +250,18 @@ def verdict(rep: FileReport) -> Verdict:
         removed = sum(1 for f in rep.findings if f.removed)
         if worst >= Severity.HIGH:
             return Verdict("Still risky", "bad", "Something serious survived cleaning.")
+        items = f"Removed {removed} item{'s' if removed != 1 else ''}. " if removed else ""
         if rep.action == "kept":
+            if worst >= Severity.LOW:
+                return Verdict("Copied unchanged", "warn", "Kept as is to preserve its Content Credentials, so its "
+                                                           "metadata is still there. Use --strip-provenance to remove "
+                                                           "it.")
             return Verdict("Copied unchanged", "good", "Kept as is to preserve its Content Credentials.")
+        if worst >= Severity.LOW:  # something was left in place on purpose (e.g. visible AI instructions)
+            return Verdict("Cleaned, needs a look", "warn", f"{items}Some findings were left in place. "
+                                                            "Read them before sharing.")
         if removed:
-            return Verdict("Cleaned", "good", f"Removed {removed} item{'s' if removed != 1 else ''}. "
-                                              "The clean copy is ready to share.")
+            return Verdict("Cleaned", "good", f"{items}The clean copy is ready to share.")
         return Verdict("Already clean", "good", "Nothing needed removing.")
     if worst >= Severity.HIGH:
         return Verdict("Do not open", "bad", "Likely dangerous. Don't open it unless you trust the source.")

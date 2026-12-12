@@ -599,6 +599,8 @@ if QObject is not None:
             self.worker = None
             self._busy(False)
             self._refresh_paths()
+            if getattr(self, "_close_when_done", False):
+                QTimer.singleShot(0, self.close)
 
         # -- results ---------------------------------------------------------
         def _fill_table(self) -> None:
@@ -754,11 +756,14 @@ if QObject is not None:
                               "reported, not removed.</p><p>MIT licence.</p>")
 
         def closeEvent(self, e):  # noqa: N802
-            if self.worker:
-                self.worker.stop()
-            if self.thread:
-                self.thread.quit()
-                self.thread.wait(5000)
+            # A file that is being written can't be interrupted safely, so wait for it and close afterwards.
+            if self.thread is not None:
+                self._close_when_done = True
+                if self.worker:
+                    self.worker.stop()
+                self.announce("Finishing the current file, then closing.")
+                e.ignore()
+                return
             super().closeEvent(e)
 
 

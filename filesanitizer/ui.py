@@ -82,6 +82,17 @@ def _status(f: Finding, action: str) -> str | None:
     return "noted"
 
 
+def _all_details(f: Finding) -> list[str]:
+    out = []
+    for k, v in f.detail.items():
+        if v in (None, "", []):
+            continue
+        if isinstance(v, (list, tuple)):
+            v = "; ".join(str(x) for x in v)
+        out.append(f"{k.replace('_', ' ')}: {v}")
+    return out
+
+
 def _key_detail(f: Finding) -> str | None:
     for k in ("decoded", "excerpts", "z_score", "fields", "signature", "rule"):
         if k in f.detail and f.detail[k] not in (None, "", []):
@@ -162,8 +173,7 @@ class Display:
                 if self.explain and ex.why:
                     line += f" Why it matters: {ex.why}"
                 self.say(line)
-                d = _key_detail(f)
-                if d:
+                for d in (_all_details(f) if self.verbose else [x for x in [_key_detail(f)] if x]):
                     self.say(f"   Detail, {d}")
         else:
             self.say("Findings: none.")
@@ -198,8 +208,7 @@ class Display:
                 what = Text(f.message, style="title" if f.severity >= Severity.MEDIUM else "")
                 if self.explain and ex.why:
                     what.append(f"\n{ex.why}", style="muted")
-                d = _key_detail(f)
-                if d:
+                for d in (_all_details(f) if self.verbose else [x for x in [_key_detail(f)] if x]):
                     what.append(f"\n{d}", style="accent")
                 status = _status(f, rep.action)
                 row = [Text(SEV_WORD[f.severity].upper(), style=f"sev.{f.severity.name.lower()}"), what]
